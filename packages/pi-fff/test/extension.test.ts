@@ -1236,6 +1236,86 @@ describe("grep/find edge branches", () => {
     await shutdown(setup);
   });
 
+  test("find advances weak pages by visible rows only", async () => {
+    const pool = fullPageFiles().slice(0, 12);
+    const offsets: number[] = [];
+    fileSearchImpl = (_, options) => {
+      const { pageIndex } = options as { pageIndex: number };
+      offsets.push(pageIndex);
+      const items = pool.slice(pageIndex);
+      return {
+        ok: true,
+        value: {
+          items,
+          scores: items.map(() => ({ total: 1 })),
+          totalMatched: pool.length,
+          totalFiles: pool.length,
+        },
+      };
+    };
+    const setup = await start();
+    const tool = toolWithName(setup, "find");
+    const shown: string[] = [];
+    let cursor: string | undefined;
+    for (const offset of [0, 5, 10]) {
+      const result = await tool.execute(
+        "call",
+        { pattern: "config", cursor },
+        abortOptions().signal,
+      );
+      const text = result.content[0].text;
+      shown.push(...text.match(/src\/f\d+\.ts/g));
+      cursor = text.match(/cursor="(\d+)"/)?.[1];
+      expect(result.details.pageIndex).toBe(offset);
+      expect(result.details.hasMore).toBe(offset < 10);
+      expect(Boolean(cursor)).toBe(offset < 10);
+    }
+    expect(shown).toEqual(pool.map((item) => item.relativePath));
+    expect(offsets).toEqual([0, 5, 10]);
+    await shutdown(setup);
+  });
+
+  test("find bounds large limits and rejects changed or stale cursors", async () => {
+    const pool = [...fullPageFiles(), ...fullPageFiles()];
+    const calls: unknown[] = [];
+    fileSearchImpl = (_, options) => {
+      calls.push(options);
+      const { pageIndex, pageSize } = options as { pageIndex: number; pageSize: number };
+      const items = pool.slice(pageIndex, pageIndex + pageSize);
+      return {
+        ok: true,
+        value: {
+          items,
+          scores: items.map(() => ({ total: 100 })),
+          totalMatched: pool.length,
+          totalFiles: pool.length,
+        },
+      };
+    };
+    const setup = await start();
+    const tool = toolWithName(setup, "find");
+    const run = (args: Record<string, unknown>) =>
+      tool.execute("call", { pattern: "config", ...args }, abortOptions().signal);
+    const first = await run({ path: "src/", exclude: ["*.js"], limit: 500 });
+    const cursor = first.content[0].text.match(/cursor="(\d+)"/)?.[1];
+    expect(cursor).toBeDefined();
+    expect(first.content[0].text).toContain("10 more matches available");
+    for (const patch of [
+      { cursor: "" }, { cursor: "invalid" }, { pattern: "other" },
+      { path: "lib/" }, { exclude: ["*.ts"] }, { limit: 2 },
+    ]) {
+      await expect(run({ cursor, ...patch })).rejects.toThrow("Invalid or expired");
+    }
+    const last = await run({ cursor });
+    expect(last.details.hasMore).toBe(false);
+    await shutdown(setup);
+    await expect(run({ cursor })).rejects.toThrow("Invalid or expired");
+    expect(calls).toEqual([
+      { pageIndex: 0, pageSize: 50 },
+      { pageIndex: 50, pageSize: 50 },
+    ]);
+  });
+
   // find：glob 约束型查询跳过 weak 降噪——低分命中样本不被 cap 到 5 条、
   // limit 全量生效，满页时照常给出翻页 cursor（原行为：弱匹配被截断且不可翻页）
   test("find skips the weak cap for pure glob queries", async () => {

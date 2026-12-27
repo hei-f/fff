@@ -18,8 +18,8 @@ A [pi](https://github.com/badlogic/pi-mono) extension that replaces the built-in
 - **Query history** — remembers which files were selected for which queries. Combo boost.
 - **Git-aware** — modified/staged/untracked files are boosted in results.
 - **Smart case** — case-insensitive when query is all lowercase, case-sensitive otherwise.
-- **Fuzzy file search** — `find` uses fuzzy matching, not glob-only. Typo-tolerant. Glob-constrained queries (`*.rs`, `src/**`) return full results directly.
-- **Cursor pagination** — grep and find results include a cursor for fetching the next page; find cursors resume from absolute offsets, so pages do not overlap.
+- **Fuzzy file search** — `find` uses fuzzy matching, not glob-only. Typo-tolerant. Glob patterns such as `*.rs` skip weak-match sampling.
+- **Cursor pagination** — `grep` and `find` return a cursor when another page is available.
 
 ## Install
 
@@ -117,15 +117,15 @@ For a page inside a file, the extension repeats the native search from the curre
 
 Fuzzy file name search. Frecency-ranked. Matches the whole repo-relative path, not just the filename.
 
-Glob-constrained queries return complete results directly — the weak-match gate caps output only for pure fuzzy queries. Pagination resumes from absolute offsets, so successive pages never overlap.
+Weak fuzzy matches show up to five files per page. Glob patterns use the normal page limit. Narrow broad searches first. Each cursor resumes after the last displayed file. Restart after index or ranking changes because offsets refer to the live list.
 
 Parameters:
 
 - `pattern` — fuzzy query (e.g. `main.ts`, `src/ config`)
 - `path` — directory/file constraint (e.g. `src/`, `*.ts`)
 - `exclude` — exclude paths (comma/space-separated or array; leading `!` optional, e.g. `test/,*.min.js`)
-- `limit` — max results per page (default: 30)
-- `cursor` — pagination cursor from previous result
+- `limit` — results per page, default 30, maximum 50.
+- `cursor` — use the same pattern in this session. Omit `path`, `exclude` and `limit` to reuse them, or repeat their values. The session retains the latest 200 find cursors. Restart without a cursor if it expires or the query changes.
 
 ## Commands
 

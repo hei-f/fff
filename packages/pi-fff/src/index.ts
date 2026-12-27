@@ -47,6 +47,7 @@ export { SCAN_TIMEOUT_MS } from "./sdk";
 
 const DEFAULT_GREP_LIMIT = 20;
 const DEFAULT_FIND_LIMIT = 30;
+const FIND_PAGE_SIZE_MAX = 50;
 const GREP_PAGE_SIZE_MAX = 50;
 const GREP_CONTEXT_MAX = 20;
 const GREP_MAX_LINE_LENGTH = 500;
@@ -81,6 +82,9 @@ let cursorCounter = 0;
 // find 翻页使用绝对偏移 cursor：原生 fileSearch 将 pageIndex 视为 skip 偏移，
 // 记录下一页的绝对偏移与产生它的 query+limit；存储 token 对 agent 不透明。
 interface FindCursor {
+  cwd: string;
+  path?: string;
+  exclude?: string | string[];
   query: string;
   pattern: string;
   pageSize: number;
@@ -88,22 +92,7 @@ interface FindCursor {
   auxRoot?: string;
 }
 
-const findCursorCache = new Map<string, FindCursor>();
 let findCursorCounter = 0;
-
-function storeFindCursor(cursor: FindCursor): string {
-  const id = `${++findCursorCounter}`;
-  findCursorCache.set(id, cursor);
-  if (findCursorCache.size > 200) {
-    const first = findCursorCache.keys().next().value;
-    if (first) findCursorCache.delete(first);
-  }
-  return id;
-}
-
-function getFindCursor(id: string): FindCursor | undefined {
-  return findCursorCache.get(id);
-}
 
 // ---------------------------------------------------------------------------
 // Output formatting helpers
@@ -293,6 +282,7 @@ export default function fffExtension(pi: ExtensionAPI) {
   let finderPromise: Promise<FileFinderApi> | null = null;
   let activeCwd = process.cwd();
   const grepPages = new Map<string, GrepPage>();
+  let findPages = new Map<string, FindCursor>();
 
   const config = loadConfig();
 
@@ -705,6 +695,7 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     grepPages.clear();
+    findPages = new Map();
     try {
       prepareSession(ctx);
       registerAutocompleteProvider(ctx);
@@ -747,6 +738,7 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     grepPages.clear();
+    findPages = new Map();
     destroyFinder();
     // 会话替换/新会话可能复用同一扩展实例：复位守卫，下次 session_start 重新
     // 评估激活与 opt-out（工厂已随 destroyFinder 销毁，不复位将无法重建）。
@@ -1098,7 +1090,7 @@ export default function fffExtension(pi: ExtensionAPI) {
     ...pathExcludeSchema,
     limit: Type.Optional(
       Type.Number({
-        description: `Max results per page (default ${DEFAULT_FIND_LIMIT})`,
+        description: `Results per page (default ${DEFAULT_FIND_LIMIT}, max ${FIND_PAGE_SIZE_MAX})`,
       }),
     ),
     cursor: Type.Optional(
@@ -1124,8 +1116,25 @@ export default function fffExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
-      // if resumed we use the same picker as before
-      const resumed = params.cursor ? getFindCursor(params.cursor) : undefined;
+      const pages = findPages;
+      const resumed = params.cursor ? pages.get(params.cursor) : undefined;
+      const effectiveLimit = Math.min(
+        FIND_PAGE_SIZE_MAX,
+        Math.max(1, Math.floor(params.limit ?? resumed?.pageSize ?? DEFAULT_FIND_LIMIT)),
+      );
+      const path = params.path ?? resumed?.path;
+      const exclude = params.exclude ?? resumed?.exclude;
+      if (
+        params.cursor !== undefined &&
+        (!resumed ||
+          resumed.cwd !== activeCwd ||
+          resumed.pattern !== params.pattern ||
+          resumed.pageSize !== effectiveLimit ||
+          resumed.path !== path ||
+          JSON.stringify(resumed.exclude) !== JSON.stringify(exclude))
+      ) {
+        throw new Error("Invalid or expired find cursor. Restart without cursor.");
+      }
       const pool = auxPool;
       if (!pool)
         throw new Error("FFF auxiliary finder pool is not initialized");
@@ -1144,10 +1153,6 @@ export default function fffExtension(pi: ExtensionAPI) {
           );
 
       const picker = aux ? aux.finder : await ensureFinder(activeCwd);
-      const effectiveLimit = resumed
-        ? resumed.pageSize
-        : Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
-
       const query = resumed
         ? resumed.query
         : aux && "query" in aux
@@ -1170,19 +1175,14 @@ export default function fffExtension(pi: ExtensionAPI) {
       const formatted = formatFindOutput(result, effectiveLimit, pattern);
       let output = formatted.output;
 
-      // Infer hasMore: native fileSearch fills pageSize when more results
-      // exist, so if we got a full page AND totalMatched exceeds what we've
-      // shown so far there's another page to fetch.
-      const shownSoFar = offset + result.items.length;
-      const hasMore =
-        result.items.length >= effectiveLimit &&
-        result.totalMatched > shownSoFar;
+      const shownSoFar = offset + formatted.shownCount;
+      const hasMore = formatted.shownCount > 0 && result.totalMatched > shownSoFar;
 
       const notices: string[] = [];
       // 结果非空时探测段型排除项，拼错目录名的静默失效变为可见提示
       appendExcludeSegmentHints(
         notices,
-        params.exclude,
+        exclude,
         picker,
         aux?.root ?? activeCwd,
         result.items.length > 0,
@@ -1192,16 +1192,20 @@ export default function fffExtension(pi: ExtensionAPI) {
           `Query "${pattern}" produced only weak scattered fuzzy matches. Output capped at ${formatted.shownCount}/${result.totalMatched}.`,
         );
 
-      if (!formatted.weak && hasMore) {
+      if (hasMore) {
         const remaining = result.totalMatched - shownSoFar;
-        const cursorId = storeFindCursor({
+        const cursorId = String(++findCursorCounter);
+        pages.set(cursorId, {
+          cwd: activeCwd,
+          path,
+          exclude: Array.isArray(exclude) ? [...exclude] : exclude,
           query,
           pattern,
           pageSize: effectiveLimit,
-          // 当次 offset + 本页条数 = 下一页的绝对偏移
-          nextOffset: offset + result.items.length,
+          nextOffset: shownSoFar,
           auxRoot,
         });
+        if (pages.size > 200) pages.delete(pages.keys().next().value!);
         notices.push(
           `${remaining} more match${remaining === 1 ? "" : "es"} available. cursor="${cursorId}" to continue`,
         );
