@@ -133,7 +133,7 @@ The MCP server gives any agent a file search tool that is faster and more token-
 ### Install
 
 ```bash
-pi install npm:@hf-pi/fff
+pi install git:github.com/hei-f/fff
 ```
 
 The extension runs exclusively in override mode: it replaces pi's built-in `grep` and `find` with FFF implementations right after install.

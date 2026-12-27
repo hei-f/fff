@@ -1127,7 +1127,7 @@ describe("grep/find edge branches", () => {
     const tool = toolWithName(setup, "grep");
     await tool.execute(
       "call-1",
-      { pattern: "x", path: "/tmp/fff-aux-grep" },
+      { pattern: "x", path: path.join(agentDir, "fff-aux-grep") },
       abortOptions().signal,
     );
 
@@ -1617,7 +1617,7 @@ describe("grep/find edge branches", () => {
     const tool = toolWithName(setup, "find");
     const first = await tool.execute(
       "call-1",
-      { pattern: "config", path: "/tmp/fff-aux-root" },
+      { pattern: "config", path: path.join(agentDir, "fff-aux-root") },
       abortOptions().signal,
     );
     expect(createCalls).toHaveLength(2);

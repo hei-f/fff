@@ -29,34 +29,18 @@ Requirements:
 
 ### Install as a pi package
 
-**Via npm (recommended):**
+**Install this fork from Git:**
 
 ```bash
-pi install npm:@hf-pi/fff
+pi install git:github.com/hei-f/fff
 ```
 
-Project-local install:
-
-```bash
-pi install -l npm:@hf-pi/fff
-```
-
-**Via git:**
-
-```bash
-pi install git:github.com/dmtrKovalenko/fff
-```
-
-Pin to a release:
-
-```bash
-pi install git:github.com/dmtrKovalenko/fff@v0.3.0
-```
+Use `pi update git:github.com/hei-f/fff` for an existing unpinned Git installation. Restart Pi after updating. Remove any other FFF registration first.
 
 ### Local development / manual install
 
 ```bash
-git clone https://github.com/dmtrKovalenko/fff.git
+git clone https://github.com/hei-f/fff.git
 cd fff/packages/pi-fff
 npm install
 ```
@@ -80,6 +64,8 @@ After install, this extension registers FFF-powered `grep` and `find` tools that
 ## Native dependencies
 
 The Bun and Node SDK bindings live under `vendor/fff-bun/` and `vendor/fff-node/`. The SDK looks for a bundled native library before trying a platform package. This checkout contains the macOS arm64 library. Check the contents of your install before assuming it includes a binary for your platform.
+
+Pi installs the Node binding dependency from the repository root. On Windows x64, keep npm optional dependencies enabled to install the DLL.
 
 For a local Windows x64 installation with the Node binding, run `npm install --no-save @ff-labs/fff-bin-win32-x64@0.11.0` from this package directory if the DLL is missing. This combination was tested with Pi 1.12.0 and `ffi-rs` 1.3.7.
 

@@ -1,5 +1,11 @@
 {
   "private": true,
+  "dependencies": {
+    "ffi-rs": "1.3.7"
+  },
+  "optionalDependencies": {
+    "@ff-labs/fff-bin-win32-x64": "0.11.0"
+  },
   "pi": {
     "extensions": ["./packages/pi-fff/src/index.ts"]
   }
