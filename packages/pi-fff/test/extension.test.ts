@@ -949,37 +949,136 @@ describe("grep per-file cap (#825)", () => {
     return tool;
   }
 
-  // Grep cursors advance by file offset, so maxMatchesPerFile must NOT be clamped
-  // to pageSize — otherwise same-file overflow is unreachable on later pages.
-  test("passes a per-file cap decoupled from pageSize", async () => {
-    let captured: any;
-    grepImpl = (_query, options) => {
-      captured = options;
-      return {
-        ok: true,
-        value: {
-          items: [],
-          totalMatched: 0,
-          totalFiles: 0,
-          totalFilesSearched: 0,
-          filteredFileCount: 0,
-          nextCursor: null,
-        },
-      };
-    };
+  function matches(count: number, file = "src/a.ts") {
+    return Array.from({ length: count }, (_, i) => ({
+      relativePath: file,
+      lineNumber: i + 1,
+      col: 1,
+      lineContent: "TODO " + i,
+    }));
+  }
 
+  function page(items: unknown[], nextCursor: unknown = null) {
+    return {
+      ok: true,
+      value: {
+        items,
+        nextCursor,
+        totalMatched: items.length,
+        totalFiles: 1,
+        totalFilesSearched: 1,
+        filteredFileCount: 1,
+      },
+    };
+  }
+
+  function next(text: string) {
+    return text.match(/cursor="(fff_c\d+)"/)?.[1];
+  }
+
+  test("pages past 200 in one file before consuming the next file cursor", async () => {
+    const sizes: number[] = [];
+    const native = { _offset: 1 };
+    grepImpl = (_, options: any) => {
+      expect(options.pageSize).toBe(20);
+      if (options.cursor) {
+        expect(options.cursor).toBe(native);
+        return page(matches(2, "src/b.ts"));
+      }
+      sizes.push(options.maxMatchesPerFile);
+      return page(matches(301).slice(0, options.maxMatchesPerFile), native);
+    };
     const setup = await start();
     const tool = grepTool(setup);
-    await tool.execute(
-      "call-1",
-      { pattern: "TODO", limit: 20 },
+    let cursor: string | undefined;
+    const lines: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const result = await tool.execute(
+        "grep",
+        { pattern: "TODO", cursor },
+        abortOptions().signal,
+      );
+      const text = result.content[0].text;
+      expect(result.details.totalMatched).toBe(i === 15 ? 1 : 20);
+      expect(text).not.toContain("src/b.ts");
+      lines.push(
+        ...Array.from(text.matchAll(/^ (\d+):/gm), (m: any) => Number(m[1])),
+      );
+      cursor = next(text);
+      expect(cursor).toBeDefined();
+    }
+    expect(lines).toEqual(Array.from({ length: 301 }, (_, i) => i + 1));
+    expect(sizes).toEqual(Array.from({ length: 16 }, (_, i) => 21 + 20 * i));
+    const last = await tool.execute(
+      "grep",
+      { pattern: "TODO", cursor },
       abortOptions().signal,
     );
+    expect(last.content[0].text).toContain("src/b.ts");
+    expect(next(last.content[0].text)).toBeUndefined();
+    await shutdown(setup);
+  });
 
-    expect(captured).toBeDefined();
-    expect(captured.pageSize).toBe(20);
-    expect(captured.maxMatchesPerFile).toBe(200);
-    expect(captured.maxMatchesPerFile).toBeGreaterThan(captured.pageSize);
+  test("exact boundary has no extra page, large limits cap at 50", async () => {
+    grepImpl = (_, options: any) => {
+      expect(options.maxMatchesPerFile).toBe(51);
+      return page(matches(50));
+    };
+    const setup = await start();
+    const result = await grepTool(setup).execute(
+      "grep",
+      { pattern: "TODO", limit: 300 },
+      abortOptions().signal,
+    );
+    expect(next(result.content[0].text)).toBeUndefined();
+    expect(result.details.totalMatched).toBe(50);
+    await shutdown(setup);
+  });
+
+  test("refuses unknown, mismatched and changed continuations", async () => {
+    grepImpl = () => page(matches(3));
+    const setup = await start();
+    const tool = grepTool(setup);
+    const run = (cursor?: string, pattern = "TODO") =>
+      tool.execute(
+        "grep",
+        { pattern, limit: 2, cursor },
+        abortOptions().signal,
+      );
+    const cursor = next((await run()).content[0].text);
+    expect(cursor).toBeDefined();
+    await expect(run("fff_c0")).rejects.toThrow("Invalid or expired");
+    await expect(run(cursor, "other")).rejects.toThrow("Invalid or expired");
+    grepImpl = () => page(matches(3, "other.ts"));
+    await expect(run(cursor)).rejects.toThrow("results changed");
+    await shutdown(setup);
+    await expect(run(cursor)).rejects.toThrow("Invalid or expired");
+  });
+
+  test("fuzzy continuation preserves fallback mode and previous limit", async () => {
+    const modes: string[] = [];
+    grepImpl = (_, options: any) => {
+      modes.push(options.mode);
+      return page(options.mode === "fuzzy" ? matches(3) : []);
+    };
+    const setup = await start();
+    const tool = grepTool(setup);
+    const first = await tool.execute(
+      "grep",
+      { pattern: "TODO", limit: 2 },
+      abortOptions().signal,
+    );
+    const cursor = next(first.content[0].text);
+    const last = await tool.execute(
+      "grep",
+      { pattern: "TODO", cursor },
+      abortOptions().signal,
+    );
+    expect(last.content[0].text).toContain("0 exact matches");
+    expect(last.content[0].text).toContain(" 3: TODO 2");
+    expect(next(last.content[0].text)).toBeUndefined();
+    expect(modes).toEqual(["plain", "fuzzy", "fuzzy"]);
+    await shutdown(setup);
   });
 });
 

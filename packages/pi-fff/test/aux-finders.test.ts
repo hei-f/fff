@@ -10,7 +10,8 @@ import {
 } from "../src/aux-finders";
 
 describe("routePathConstraint", () => {
-  const cwd = "/tmp/workspace";
+  const tmp = path.resolve(os.tmpdir());
+  const cwd = path.join(tmp, "workspace");
 
   test("returns null for workspace-relative paths", () => {
     expect(routePathConstraint("src/", cwd)).toBeNull();
@@ -21,12 +22,12 @@ describe("routePathConstraint", () => {
   });
 
   test("returns null for absolute paths inside the workspace", () => {
-    expect(routePathConstraint("/tmp/workspace/src", cwd)).toBeNull();
+    expect(routePathConstraint(path.join(cwd, "src"), cwd)).toBeNull();
   });
 
   test("routes absolute paths outside the workspace", () => {
-    const route = routePathConstraint("/tmp", cwd);
-    expect(route).toEqual({ root: "/tmp", suffix: "" });
+    const route = routePathConstraint(tmp, cwd);
+    expect(route).toEqual({ root: tmp, suffix: "" });
   });
 
   if (process.platform === "win32") {
@@ -38,19 +39,23 @@ describe("routePathConstraint", () => {
   }
 
   test("splits glob suffix from existing dir prefix", () => {
-    const route = routePathConstraint("/tmp/**/*.ts", cwd);
-    expect(route).toEqual({ root: "/tmp", suffix: "**/*.ts" });
+    const route = routePathConstraint(path.join(tmp, "**", "*.ts"), cwd);
+    expect(route).toEqual({ root: tmp, suffix: "**/*.ts" });
   });
 
   test("walks up to existing ancestor when tail does not exist", () => {
-    const route = routePathConstraint("/tmp/__nonexistent_dir_xyz__", cwd);
-    expect(route).toEqual({ root: "/tmp", suffix: "__nonexistent_dir_xyz__" });
+    const route = routePathConstraint(path.join(tmp, "__nonexistent_dir_xyz__"), cwd);
+    expect(route).toEqual({ root: tmp, suffix: "__nonexistent_dir_xyz__" });
   });
 
   test("expands ~ to the home directory", () => {
     expect(routePathConstraint("~", cwd)).toEqual({
       root: os.homedir(),
       suffix: "",
+    });
+    expect(routePathConstraint(`~${path.sep}__fff_nope__`, cwd)).toEqual({
+      root: os.homedir(),
+      suffix: "__fff_nope__",
     });
     expect(routePathConstraint("~/__fff_nope__", cwd)).toEqual({
       root: os.homedir(),
@@ -71,6 +76,13 @@ describe("routePathConstraint", () => {
 
     test("routes ../sibling to the sibling directory", () => {
       expect(routePathConstraint("../fff-demo/", workspace)).toEqual({
+        root: sibling,
+        suffix: "",
+      });
+    });
+
+    test("routes sibling paths with the native separator", () => {
+      expect(routePathConstraint(path.join("..", "fff-demo"), workspace)).toEqual({
         root: sibling,
         suffix: "",
       });
@@ -110,12 +122,18 @@ describe("rootCovers", () => {
     expect(rootCovers("/", "/a")).toBe(true);
     expect(rootCovers("/a/b", "/a")).toBe(false);
     expect(rootCovers("/a/b", "/a/bc")).toBe(false);
+    expect(rootCovers("/a/b", "/a/b/../c")).toBe(false);
+    if (process.platform === "win32") {
+      expect(rootCovers("C:/a/b", "C:\\a\\b\\c")).toBe(true);
+      expect(rootCovers("C:/a/b", "D:/a/b/c")).toBe(false);
+    }
   });
 });
 
 describe("resolveAuxRoot", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fff-aux-"));
   const tmpFile = path.join(tmpDir, "real-file.ts");
+  const root = path.parse(tmpDir).root;
   fs.writeFileSync(tmpFile, "");
 
   afterAll(() => {
@@ -152,14 +170,14 @@ describe("resolveAuxRoot", () => {
   });
 
   test("fully bogus path walks up to filesystem root", () => {
-    expect(resolveAuxRoot("/__fff_nope__/x/y.ts")).toEqual({
-      root: "/",
+    expect(resolveAuxRoot(path.join(root, "__fff_nope__", "x", "y.ts"))).toEqual({
+      root,
       suffix: "__fff_nope__/x/y.ts",
     });
   });
 
   test("bare filesystem root resolves to itself", () => {
-    expect(resolveAuxRoot("/")).toEqual({ root: "/", suffix: "" });
+    expect(resolveAuxRoot(root)).toEqual({ root, suffix: "" });
   });
 
   test("trailing slashes are ignored", () => {
