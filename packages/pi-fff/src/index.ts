@@ -5,6 +5,7 @@
  * @-mention autocomplete suggestions to the interactive editor.
  */
 
+import { createHash } from "node:crypto";
 import nodePath from "node:path";
 import type {
   ExtensionAPI,
@@ -41,11 +42,8 @@ export { SCAN_TIMEOUT_MS } from "./sdk";
 
 const DEFAULT_GREP_LIMIT = 20;
 const DEFAULT_FIND_LIMIT = 30;
+const FIND_PAGE_SIZE_MAX = 50;
 const GREP_PAGE_SIZE_MAX = 50;
-// Per-file match cap. Must stay decoupled from pageSize: grep cursors advance by
-// file offset, so clamping this to pageSize makes same-file overflow unreachable
-// on later pages (#825). Matches the engine default.
-const GREP_MAX_MATCHES_PER_FILE = 200;
 const GREP_CONTEXT_MAX = 20;
 const GREP_MAX_LINE_LENGTH = 500;
 const MENTION_MAX_RESULTS = 20;
@@ -66,26 +64,22 @@ const TOOL_NAMES = { grep: "grep", find: "find" } as const;
 // Cursor store — simple bounded Map for pagination cursors
 // ---------------------------------------------------------------------------
 
-const cursorCache = new Map<string, GrepCursor>();
+interface GrepPage {
+  scope: string;
+  native: GrepCursor | null;
+  skip: number;
+  prefix: string;
+  fuzzy: boolean;
+  pageSize: number;
+}
 let cursorCounter = 0;
-
-function storeCursor(cursor: GrepCursor): string {
-  const id = `fff_c${++cursorCounter}`;
-  cursorCache.set(id, cursor);
-  if (cursorCache.size > 200) {
-    const first = cursorCache.keys().next().value;
-    if (first) cursorCache.delete(first);
-  }
-  return id;
-}
-
-function getCursor(id: string): GrepCursor | undefined {
-  return cursorCache.get(id);
-}
 
 // find 翻页使用绝对偏移 cursor：原生 fileSearch 将 pageIndex 视为 skip 偏移，
 // 记录下一页的绝对偏移与产生它的 query+limit；存储 token 对 agent 不透明。
 interface FindCursor {
+  cwd: string;
+  path?: string;
+  exclude?: string | string[];
   query: string;
   pattern: string;
   pageSize: number;
@@ -93,22 +87,7 @@ interface FindCursor {
   auxRoot?: string;
 }
 
-const findCursorCache = new Map<string, FindCursor>();
 let findCursorCounter = 0;
-
-function storeFindCursor(cursor: FindCursor): string {
-  const id = `${++findCursorCounter}`;
-  findCursorCache.set(id, cursor);
-  if (findCursorCache.size > 200) {
-    const first = findCursorCache.keys().next().value;
-    if (first) findCursorCache.delete(first);
-  }
-  return id;
-}
-
-function getFindCursor(id: string): FindCursor | undefined {
-  return findCursorCache.get(id);
-}
 
 // ---------------------------------------------------------------------------
 // Output formatting helpers
@@ -297,6 +276,8 @@ export default function fffExtension(pi: ExtensionAPI) {
   // deadlock at the native layer (issue #403).
   let finderPromise: Promise<FileFinderApi> | null = null;
   let activeCwd = process.cwd();
+  const grepPages = new Map<string, GrepPage>();
+  let findPages = new Map<string, FindCursor>();
 
   const config = loadConfig();
 
@@ -708,6 +689,8 @@ export default function fffExtension(pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    grepPages.clear();
+    findPages = new Map();
     try {
       prepareSession(ctx);
       registerAutocompleteProvider(ctx);
@@ -749,6 +732,8 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    grepPages.clear();
+    findPages = new Map();
     destroyFinder();
     // 会话替换/新会话可能复用同一扩展实例：复位守卫，下次 session_start 重新
     // 评估激活与 opt-out（工厂已随 destroyFinder 销毁，不复位将无法重建）。
@@ -889,6 +874,12 @@ export default function fffExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
+      const resume = params.cursor ? grepPages.get(params.cursor) : undefined;
+      if (params.cursor !== undefined && !resume) {
+        throw new Error(
+          "Invalid or expired grep cursor. Restart without cursor.",
+        );
+      }
       const pattern = params.pattern;
       const aux = await resolveFinderForPath(
         params.path,
@@ -897,11 +888,13 @@ export default function fffExtension(pi: ExtensionAPI) {
       );
 
       const picker = aux ? aux.finder : await ensureFinder(activeCwd);
-      const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
-      // pageSize caps TOTAL matches across all files (soft cap: the current file
-      // is always finished first). maxMatchesPerFile stays decoupled at the engine
-      // default so same-file overflow remains reachable via cursor (#825).
-      const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
+      const pageSize = Math.min(
+        Math.max(
+          1,
+          Math.floor(params.limit ?? resume?.pageSize ?? DEFAULT_GREP_LIMIT),
+        ),
+        GREP_PAGE_SIZE_MAX,
+      );
       const context = clampContext(params.context);
       const query = aux
         ? aux.query
@@ -948,60 +941,77 @@ export default function fffExtension(pi: ExtensionAPI) {
       // (case-insensitive when pattern is all lowercase).
       const smartCase = params.caseSensitive !== true;
 
-      const grepResult = picker.grep(query, {
-        mode,
-        smartCase,
-        maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE,
-        pageSize,
-        cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
-        beforeContext: context,
-        afterContext: context,
-        classifyDefinitions: true,
-        timeBudgetMs: GREP_TIME_BUDGET_MS,
-      });
+      const scope = createHash("sha256")
+        .update(
+          JSON.stringify([
+            activeCwd,
+            aux?.root,
+            query,
+            pattern,
+            params.path,
+            params.exclude,
+            smartCase,
+            context,
+            pageSize,
+          ]),
+        )
+        .digest("hex");
+      if (resume && resume.scope !== scope) {
+        throw new Error(
+          "Invalid or expired grep cursor. Restart without cursor.",
+        );
+      }
 
-      if (!grepResult.ok) throw new Error(grepResult.error);
-
-      let result = grepResult.value;
-      let fuzzyNotice: string | null = null;
-
-      // if we hit the timeout do not run the fuzzy fallback
-      // cause it will only consumer more time
-      if (
-        result.items.length === 0 &&
-        !result.nextCursor &&
-        !params.cursor &&
-        mode !== "regex" &&
-        // caseSensitive=true 为严格语义：0 精确命中直接返回，不启动 fuzzy 降级
-        params.caseSensitive !== true
-      ) {
-        // When the caller pinned a specific file (path has an extension), the
-        // fuzzy fallback broadens across the whole picker — the file may just
-        // be misnamed. For directory constraints (or no path), we keep the
-        // constrained query so the fallback does not leak matches from
-        // excluded / out-of-scope directories.
-        const lastSeg = params.path?.split(/[\\/]/).pop() ?? "";
-        const pathTargetsFile = /\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSeg);
-        const fuzzyQuery = pathTargetsFile ? pattern : query;
-        const fuzzy = picker.grep(fuzzyQuery, {
-          mode: "fuzzy",
+      // Native cursors skip whole files. Replay only the current native page,
+      // collecting one extra match to detect overflow within the last file.
+      const skip = resume?.skip ?? 0;
+      const end = skip + pageSize;
+      const lastSeg = params.path?.split(/[\\/]/).pop() ?? "";
+      const fuzzyQuery = /\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSeg)
+        ? pattern
+        : query;
+      const search = (fuzzy: boolean) =>
+        picker.grep(fuzzy ? fuzzyQuery : query, {
+          mode: fuzzy ? "fuzzy" : mode,
           smartCase,
-          maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE,
+          maxMatchesPerFile: end + 1,
           pageSize,
-          cursor: null,
-          beforeContext: 0,
-          afterContext: 0,
+          cursor: resume?.native ?? null,
+          beforeContext: fuzzy ? 0 : context,
+          afterContext: fuzzy ? 0 : context,
           classifyDefinitions: true,
           timeBudgetMs: GREP_TIME_BUDGET_MS,
         });
 
-        if (fuzzy.ok && fuzzy.value.items.length > 0) {
-          fuzzyNotice = `0 exact matches. Maybe you meant this?`;
-          result = fuzzy.value;
+      let fuzzy = resume?.fuzzy ?? false;
+      const first = search(fuzzy);
+      if (!first.ok) throw new Error(first.error);
+      let result = first.value;
+      if (
+        !resume &&
+        !result.items.length &&
+        !result.nextCursor &&
+        mode !== "regex" &&
+        smartCase
+      ) {
+        const fallback = search(true);
+        if (fallback.ok && fallback.value.items.length) {
+          fuzzy = true;
+          result = fallback.value;
         }
       }
 
-      let output = formatGrepOutput(result);
+      if (
+        resume &&
+        skip &&
+        (result.items.length <= skip ||
+          grepPrefix(result, skip) !== resume.prefix)
+      ) {
+        throw new Error("Grep results changed. Restart without cursor.");
+      }
+      const overflow = result.items.length > end;
+      const items = result.items.slice(skip, end);
+      let output = formatGrepOutput({ ...result, items });
       const notices: string[] = [];
       // 结果非空时探测段型排除项，拼错目录名的静默失效变为可见提示
       appendExcludeSegmentHints(
@@ -1016,19 +1026,28 @@ export default function fffExtension(pi: ExtensionAPI) {
           `Invalid regex: ${result.regexFallbackError}, used literal match`,
         );
       }
-      if (result.nextCursor) {
-        notices.push(
-          `Continue with cursor="${storeCursor(result.nextCursor)}"`,
-        );
+      if (overflow || result.nextCursor) {
+        const id = `fff_c${++cursorCounter}`;
+        grepPages.set(id, {
+          scope,
+          fuzzy,
+          pageSize,
+          native: overflow ? (resume?.native ?? null) : result.nextCursor,
+          skip: overflow ? end : 0,
+          prefix: overflow ? grepPrefix(result, end) : "",
+        });
+        if (grepPages.size > 200)
+          grepPages.delete(grepPages.keys().next().value!);
+        notices.push(`Continue with cursor="${id}"`);
       }
 
       output = appendNotices(output, notices);
-      if (fuzzyNotice) output = `[${fuzzyNotice}]\n${output}`;
+      if (fuzzy) output = `[0 exact matches. Maybe you meant this?]\n${output}`;
 
       return {
         content: [{ type: "text", text: output }],
         details: {
-          totalMatched: result.totalMatched,
+          totalMatched: items.length,
           totalFiles: result.totalFiles,
         },
       };
@@ -1066,7 +1085,7 @@ export default function fffExtension(pi: ExtensionAPI) {
     ...pathExcludeSchema,
     limit: Type.Optional(
       Type.Number({
-        description: `Max results per page (default ${DEFAULT_FIND_LIMIT})`,
+        description: `Results per page (default ${DEFAULT_FIND_LIMIT}, max ${FIND_PAGE_SIZE_MAX})`,
       }),
     ),
     cursor: Type.Optional(
@@ -1092,8 +1111,25 @@ export default function fffExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
-      // if resumed we use the same picker as before
-      const resumed = params.cursor ? getFindCursor(params.cursor) : undefined;
+      const pages = findPages;
+      const resumed = params.cursor ? pages.get(params.cursor) : undefined;
+      const effectiveLimit = Math.min(
+        FIND_PAGE_SIZE_MAX,
+        Math.max(1, Math.floor(params.limit ?? resumed?.pageSize ?? DEFAULT_FIND_LIMIT)),
+      );
+      const path = params.path ?? resumed?.path;
+      const exclude = params.exclude ?? resumed?.exclude;
+      if (
+        params.cursor !== undefined &&
+        (!resumed ||
+          resumed.cwd !== activeCwd ||
+          resumed.pattern !== params.pattern ||
+          resumed.pageSize !== effectiveLimit ||
+          resumed.path !== path ||
+          JSON.stringify(resumed.exclude) !== JSON.stringify(exclude))
+      ) {
+        throw new Error("Invalid or expired find cursor. Restart without cursor.");
+      }
       const pool = auxPool;
       if (!pool)
         throw new Error("FFF auxiliary finder pool is not initialized");
@@ -1112,10 +1148,6 @@ export default function fffExtension(pi: ExtensionAPI) {
           );
 
       const picker = aux ? aux.finder : await ensureFinder(activeCwd);
-      const effectiveLimit = resumed
-        ? resumed.pageSize
-        : Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
-
       const query = resumed
         ? resumed.query
         : aux && "query" in aux
@@ -1138,19 +1170,14 @@ export default function fffExtension(pi: ExtensionAPI) {
       const formatted = formatFindOutput(result, effectiveLimit, pattern);
       let output = formatted.output;
 
-      // Infer hasMore: native fileSearch fills pageSize when more results
-      // exist, so if we got a full page AND totalMatched exceeds what we've
-      // shown so far there's another page to fetch.
-      const shownSoFar = offset + result.items.length;
-      const hasMore =
-        result.items.length >= effectiveLimit &&
-        result.totalMatched > shownSoFar;
+      const shownSoFar = offset + formatted.shownCount;
+      const hasMore = formatted.shownCount > 0 && result.totalMatched > shownSoFar;
 
       const notices: string[] = [];
       // 结果非空时探测段型排除项，拼错目录名的静默失效变为可见提示
       appendExcludeSegmentHints(
         notices,
-        params.exclude,
+        exclude,
         picker,
         aux?.root ?? activeCwd,
         result.items.length > 0,
@@ -1160,16 +1187,20 @@ export default function fffExtension(pi: ExtensionAPI) {
           `Query "${pattern}" produced only weak scattered fuzzy matches. Output capped at ${formatted.shownCount}/${result.totalMatched}.`,
         );
 
-      if (!formatted.weak && hasMore) {
+      if (hasMore) {
         const remaining = result.totalMatched - shownSoFar;
-        const cursorId = storeFindCursor({
+        const cursorId = String(++findCursorCounter);
+        pages.set(cursorId, {
+          cwd: activeCwd,
+          path,
+          exclude: Array.isArray(exclude) ? [...exclude] : exclude,
           query,
           pattern,
           pageSize: effectiveLimit,
-          // 当次 offset + 本页条数 = 下一页的绝对偏移
-          nextOffset: offset + result.items.length,
+          nextOffset: shownSoFar,
           auxRoot,
         });
+        if (pages.size > 200) pages.delete(pages.keys().next().value!);
         notices.push(
           `${remaining} more match${remaining === 1 ? "" : "es"} available. cursor="${cursorId}" to continue`,
         );
@@ -1288,4 +1319,13 @@ function appendExcludeSegmentHints(
       // 探测失败静默跳过
     }
   }
+}
+
+function grepPrefix(result: GrepResult, count: number): string {
+  const hash = createHash("sha256");
+  for (let i = 0; i < count; i++) {
+    const m = result.items[i];
+    hash.update(JSON.stringify([m.relativePath, m.lineNumber, m.col, m.lineContent]));
+  }
+  return hash.digest("hex");
 }

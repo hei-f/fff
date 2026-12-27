@@ -125,17 +125,18 @@ export class AuxFinderPool {
 // nonexistent segments both go into the suffix: we walk up to the nearest
 // existing ancestor so partially-wrong paths still resolve to a search root.
 export function resolveAuxRoot(absPath: string): { root: string; suffix: string } | null {
-  const trimmed = path.normalize(absPath.trim()).replace(/\/+$/, "") || "/";
+  const trimmed = path.normalize(absPath.trim());
   if (!path.isAbsolute(trimmed)) return null;
-  if (trimmed === path.sep) return { root: path.sep, suffix: "" };
+  const root = path.parse(trimmed).root;
+  if (trimmed === root) return { root, suffix: "" };
 
-  const parts = trimmed.split(path.sep);
+  const parts = trimmed.slice(root.length).split(path.sep).filter(Boolean);
   const firstGlob = parts.findIndex((p) => GLOB_WILDCARDS_RE.test(p));
   const boundary = firstGlob === -1 ? parts.length : firstGlob;
 
   // Deepest existing non-glob prefix wins; everything below it is suffix.
-  for (let i = boundary; i > 0; i--) {
-    const candidate = parts.slice(0, i).join(path.sep) || path.sep;
+  for (let i = boundary; i >= 0; i--) {
+    const candidate = path.join(root, ...parts.slice(0, i));
     let stat: fs.Stats;
     try {
       stat = fs.statSync(candidate);
@@ -144,7 +145,7 @@ export function resolveAuxRoot(absPath: string): { root: string; suffix: string 
     }
     if (stat.isFile()) {
       return {
-        root: parts.slice(0, i - 1).join(path.sep) || path.sep,
+        root: path.dirname(candidate),
         suffix: parts.slice(i - 1).join("/"),
       };
     }
@@ -172,11 +173,12 @@ export function routePathConstraint(
   if (!pathConstraint) return null;
   let candidate = pathConstraint.trim();
   if (!candidate) return null;
-  if (candidate === "~" || candidate.startsWith("~/"))
+  if (candidate === "~" || candidate.startsWith("~/") || candidate.startsWith(`~${path.sep}`))
     candidate = path.join(HOME_DIR, candidate.slice(1));
   if (!path.isAbsolute(candidate)) {
     // Plain workspace-relative constraints stay on the workspace finder.
-    if (candidate !== ".." && !candidate.startsWith("../")) return null;
+    if (candidate !== ".." && !candidate.startsWith("../") && !candidate.startsWith(`..${path.sep}`))
+      return null;
     candidate = path.resolve(cwd, candidate);
   }
   const rel = path.relative(cwd, candidate);
@@ -185,7 +187,5 @@ export function routePathConstraint(
 }
 
 export function rootCovers(root: string, target: string): boolean {
-  if (root === target) return true;
-  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
-  return target.startsWith(prefix);
+  return !isOutsideWorkspaceRelativePath(path.relative(root, target));
 }

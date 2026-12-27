@@ -939,37 +939,136 @@ describe("grep per-file cap (#825)", () => {
     return tool;
   }
 
-  // Grep cursors advance by file offset, so maxMatchesPerFile must NOT be clamped
-  // to pageSize — otherwise same-file overflow is unreachable on later pages.
-  test("passes a per-file cap decoupled from pageSize", async () => {
-    let captured: any;
-    grepImpl = (_query, options) => {
-      captured = options;
-      return {
-        ok: true,
-        value: {
-          items: [],
-          totalMatched: 0,
-          totalFiles: 0,
-          totalFilesSearched: 0,
-          filteredFileCount: 0,
-          nextCursor: null,
-        },
-      };
-    };
+  function matches(count: number, file = "src/a.ts") {
+    return Array.from({ length: count }, (_, i) => ({
+      relativePath: file,
+      lineNumber: i + 1,
+      col: 1,
+      lineContent: "TODO " + i,
+    }));
+  }
 
+  function page(items: unknown[], nextCursor: unknown = null) {
+    return {
+      ok: true,
+      value: {
+        items,
+        nextCursor,
+        totalMatched: items.length,
+        totalFiles: 1,
+        totalFilesSearched: 1,
+        filteredFileCount: 1,
+      },
+    };
+  }
+
+  function next(text: string) {
+    return text.match(/cursor="(fff_c\d+)"/)?.[1];
+  }
+
+  test("pages past 200 in one file before consuming the next file cursor", async () => {
+    const sizes: number[] = [];
+    const native = { _offset: 1 };
+    grepImpl = (_, options: any) => {
+      expect(options.pageSize).toBe(20);
+      if (options.cursor) {
+        expect(options.cursor).toBe(native);
+        return page(matches(2, "src/b.ts"));
+      }
+      sizes.push(options.maxMatchesPerFile);
+      return page(matches(301).slice(0, options.maxMatchesPerFile), native);
+    };
     const setup = await start();
     const tool = grepTool(setup);
-    await tool.execute(
-      "call-1",
-      { pattern: "TODO", limit: 20 },
+    let cursor: string | undefined;
+    const lines: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const result = await tool.execute(
+        "grep",
+        { pattern: "TODO", cursor },
+        abortOptions().signal,
+      );
+      const text = result.content[0].text;
+      expect(result.details.totalMatched).toBe(i === 15 ? 1 : 20);
+      expect(text).not.toContain("src/b.ts");
+      lines.push(
+        ...Array.from(text.matchAll(/^ (\d+):/gm), (m: any) => Number(m[1])),
+      );
+      cursor = next(text);
+      expect(cursor).toBeDefined();
+    }
+    expect(lines).toEqual(Array.from({ length: 301 }, (_, i) => i + 1));
+    expect(sizes).toEqual(Array.from({ length: 16 }, (_, i) => 21 + 20 * i));
+    const last = await tool.execute(
+      "grep",
+      { pattern: "TODO", cursor },
       abortOptions().signal,
     );
+    expect(last.content[0].text).toContain("src/b.ts");
+    expect(next(last.content[0].text)).toBeUndefined();
+    await shutdown(setup);
+  });
 
-    expect(captured).toBeDefined();
-    expect(captured.pageSize).toBe(20);
-    expect(captured.maxMatchesPerFile).toBe(200);
-    expect(captured.maxMatchesPerFile).toBeGreaterThan(captured.pageSize);
+  test("exact boundary has no extra page, large limits cap at 50", async () => {
+    grepImpl = (_, options: any) => {
+      expect(options.maxMatchesPerFile).toBe(51);
+      return page(matches(50));
+    };
+    const setup = await start();
+    const result = await grepTool(setup).execute(
+      "grep",
+      { pattern: "TODO", limit: 300 },
+      abortOptions().signal,
+    );
+    expect(next(result.content[0].text)).toBeUndefined();
+    expect(result.details.totalMatched).toBe(50);
+    await shutdown(setup);
+  });
+
+  test("refuses unknown, mismatched and changed continuations", async () => {
+    grepImpl = () => page(matches(3));
+    const setup = await start();
+    const tool = grepTool(setup);
+    const run = (cursor?: string, pattern = "TODO") =>
+      tool.execute(
+        "grep",
+        { pattern, limit: 2, cursor },
+        abortOptions().signal,
+      );
+    const cursor = next((await run()).content[0].text);
+    expect(cursor).toBeDefined();
+    await expect(run("fff_c0")).rejects.toThrow("Invalid or expired");
+    await expect(run(cursor, "other")).rejects.toThrow("Invalid or expired");
+    grepImpl = () => page(matches(3, "other.ts"));
+    await expect(run(cursor)).rejects.toThrow("results changed");
+    await shutdown(setup);
+    await expect(run(cursor)).rejects.toThrow("Invalid or expired");
+  });
+
+  test("fuzzy continuation preserves fallback mode and previous limit", async () => {
+    const modes: string[] = [];
+    grepImpl = (_, options: any) => {
+      modes.push(options.mode);
+      return page(options.mode === "fuzzy" ? matches(3) : []);
+    };
+    const setup = await start();
+    const tool = grepTool(setup);
+    const first = await tool.execute(
+      "grep",
+      { pattern: "TODO", limit: 2 },
+      abortOptions().signal,
+    );
+    const cursor = next(first.content[0].text);
+    const last = await tool.execute(
+      "grep",
+      { pattern: "TODO", cursor },
+      abortOptions().signal,
+    );
+    expect(last.content[0].text).toContain("0 exact matches");
+    expect(last.content[0].text).toContain(" 3: TODO 2");
+    expect(next(last.content[0].text)).toBeUndefined();
+    expect(modes).toEqual(["plain", "fuzzy", "fuzzy"]);
+    await shutdown(setup);
   });
 });
 
@@ -1028,7 +1127,7 @@ describe("grep/find edge branches", () => {
     const tool = toolWithName(setup, "grep");
     await tool.execute(
       "call-1",
-      { pattern: "x", path: "/tmp/fff-aux-grep" },
+      { pattern: "x", path: path.join(agentDir, "fff-aux-grep") },
       abortOptions().signal,
     );
 
@@ -1125,6 +1224,86 @@ describe("grep/find edge branches", () => {
       { pageIndex: 30, pageSize: 30 },
     ]);
     await shutdown(setup);
+  });
+
+  test("find advances weak pages by visible rows only", async () => {
+    const pool = fullPageFiles().slice(0, 12);
+    const offsets: number[] = [];
+    fileSearchImpl = (_, options) => {
+      const { pageIndex } = options as { pageIndex: number };
+      offsets.push(pageIndex);
+      const items = pool.slice(pageIndex);
+      return {
+        ok: true,
+        value: {
+          items,
+          scores: items.map(() => ({ total: 1 })),
+          totalMatched: pool.length,
+          totalFiles: pool.length,
+        },
+      };
+    };
+    const setup = await start();
+    const tool = toolWithName(setup, "find");
+    const shown: string[] = [];
+    let cursor: string | undefined;
+    for (const offset of [0, 5, 10]) {
+      const result = await tool.execute(
+        "call",
+        { pattern: "config", cursor },
+        abortOptions().signal,
+      );
+      const text = result.content[0].text;
+      shown.push(...text.match(/src\/f\d+\.ts/g));
+      cursor = text.match(/cursor="(\d+)"/)?.[1];
+      expect(result.details.pageIndex).toBe(offset);
+      expect(result.details.hasMore).toBe(offset < 10);
+      expect(Boolean(cursor)).toBe(offset < 10);
+    }
+    expect(shown).toEqual(pool.map((item) => item.relativePath));
+    expect(offsets).toEqual([0, 5, 10]);
+    await shutdown(setup);
+  });
+
+  test("find bounds large limits and rejects changed or stale cursors", async () => {
+    const pool = [...fullPageFiles(), ...fullPageFiles()];
+    const calls: unknown[] = [];
+    fileSearchImpl = (_, options) => {
+      calls.push(options);
+      const { pageIndex, pageSize } = options as { pageIndex: number; pageSize: number };
+      const items = pool.slice(pageIndex, pageIndex + pageSize);
+      return {
+        ok: true,
+        value: {
+          items,
+          scores: items.map(() => ({ total: 100 })),
+          totalMatched: pool.length,
+          totalFiles: pool.length,
+        },
+      };
+    };
+    const setup = await start();
+    const tool = toolWithName(setup, "find");
+    const run = (args: Record<string, unknown>) =>
+      tool.execute("call", { pattern: "config", ...args }, abortOptions().signal);
+    const first = await run({ path: "src/", exclude: ["*.js"], limit: 500 });
+    const cursor = first.content[0].text.match(/cursor="(\d+)"/)?.[1];
+    expect(cursor).toBeDefined();
+    expect(first.content[0].text).toContain("10 more matches available");
+    for (const patch of [
+      { cursor: "" }, { cursor: "invalid" }, { pattern: "other" },
+      { path: "lib/" }, { exclude: ["*.ts"] }, { limit: 2 },
+    ]) {
+      await expect(run({ cursor, ...patch })).rejects.toThrow("Invalid or expired");
+    }
+    const last = await run({ cursor });
+    expect(last.details.hasMore).toBe(false);
+    await shutdown(setup);
+    await expect(run({ cursor })).rejects.toThrow("Invalid or expired");
+    expect(calls).toEqual([
+      { pageIndex: 0, pageSize: 50 },
+      { pageIndex: 50, pageSize: 50 },
+    ]);
   });
 
   // find：glob 约束型查询跳过 weak 降噪——低分命中样本不被 cap 到 5 条、
@@ -1438,7 +1617,7 @@ describe("grep/find edge branches", () => {
     const tool = toolWithName(setup, "find");
     const first = await tool.execute(
       "call-1",
-      { pattern: "config", path: "/tmp/fff-aux-root" },
+      { pattern: "config", path: path.join(agentDir, "fff-aux-root") },
       abortOptions().signal,
     );
     expect(createCalls).toHaveLength(2);
