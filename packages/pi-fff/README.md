@@ -77,19 +77,17 @@ pi -e /path/to/fff/packages/pi-fff/src/index.ts
 
 After install, this extension registers FFF-powered `grep` and `find` tools that override pi's built-in ones.
 
-## Self-contained package
+## Native dependencies
 
-`@hf-pi/fff` bundles everything it needs at runtime: the Bun and Node SDK bindings (vendored under `vendor/fff-bun/` and `vendor/fff-node/`, including their rebuilt `dist/`) and a prebuilt native `libfff_c` library for every supported desktop platform are embedded in the npm package. There is no runtime dependency on the `@ff-labs/fff-*` registry packages — the vendored binary is resolved first, with the registry lookup kept only as a fallback. `ffi-rs` is a direct runtime dependency.
+The Bun and Node SDK bindings live under `vendor/fff-bun/` and `vendor/fff-node/`. The SDK looks for a bundled native library before trying a platform package. This checkout contains the macOS arm64 library. Check the contents of your install before assuming it includes a binary for your platform.
 
-The native layer is built from the same source as upstream FFF by the release fork (hei-f/fff) in a GitHub Actions cross-compile matrix, so every platform ships the same code and version, including the native fixes in this release.
-
-## Platform support
-
-Prebuilt native libraries are embedded for 8 desktop targets: darwin-x64 / darwin-arm64, linux-x64 / linux-arm64 (gnu and musl), win32-x64 / win32-arm64 — all from the same source and version.
+For a local Windows x64 installation with the Node binding, run `npm install --no-save @ff-labs/fff-bin-win32-x64@0.11.0` from this package directory if the DLL is missing. This combination was tested with Pi 1.12.0 and `ffi-rs` 1.3.7.
 
 Android / Termux is not supported: on those platforms `grep` and `find` fail with a missing-native-library error (known limitation).
 
 ## Tools
+
+On Windows, workspace-external paths support drive roots, mixed separators, `..\` and `~\`. The extension reuses an auxiliary index only when its root covers the requested path.
 
 Both tools share the same constraint syntax: `path` (include), `exclude` (noise), and `cursor` (pagination). Directory-style `exclude` segments (e.g. `test/`) are probed against the index whenever results are returned: a misspelled or absent directory surfaces a hint in the output instead of failing silently.
 
@@ -106,8 +104,12 @@ Parameters:
 - `exclude` — exclude paths (comma/space-separated or array; leading `!` optional, e.g. `test/,*.min.js`)
 - `caseSensitive` — force case-sensitive matching (default: smart case)
 - `context` — context lines around matches
-- `limit` — max matches (default: 20)
-- `cursor` — pagination cursor from previous result
+- `limit` — matches per page, default 20, maximum 50. Context lines do not count toward this limit.
+- `cursor` — reuse the returned token with the same query and filters in this session. Keep the same limit or omit it.
+
+Narrow a broad search before requesting more pages. To continue, pass back the cursor shown below the matches. A single file can span multiple pages, including past match 200. The extension fetches no further pages automatically. The count in `details.totalMatched` covers the displayed page only.
+
+For a page inside a file, the extension repeats the native search from the current batch and checks a digest of previously returned matches. Deep paging costs more work. The index is live, so restart the search after edits or ranking changes. Expired or incompatible cursors and detected prefix changes require a fresh search. The session retains up to 200 grep cursors without retaining match text.
 
 ### `find`
 
