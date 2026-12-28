@@ -939,6 +939,8 @@ Bug reports and pull requests welcome. Agentic coding tools are welcome to be us
 
 [MIT](./LICENSE) & open source forever.
 
+The upstream and third-party material retains its original licenses, including [MIT](LICENSE). Original contributions to this fork for which hei-f owns the copyright are subject to [MITNC-1.0](LICENSE-MITNC), within the scope stated there. Earlier grants remain unaffected.
+
 ## FAQ
 
 ### What does FFF stand for?
